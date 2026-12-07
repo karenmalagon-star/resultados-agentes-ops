@@ -160,8 +160,27 @@ function proyectarMatriz(r: any): any {
       cargos: (a.cargos || []).map(cargo), dias: (a.dias || []).map(dia),
     })),
     consolidado: cons, consolidado_dia: consDia,
+    // consolidado por líder con la regla del cierre (036): los agentes que firmó cada uno
+    lideres_mes: !Array.isArray(r.lideres_mes) ? undefined : r.lideres_mes.map((l: any) => ({ nombre: l.nombre, etiqueta: l.etiqueta, gest: l.gest, conf: l.conf, canc: l.canc, efectividad_real: l.efectividad_real, efectividad_cumpl: l.efectividad_cumpl,
+      cancelacion_real: l.cancelacion_real, cancelacion_cumpl: l.cancelacion_cumpl, ritmo: l.ritmo, compuerta: l.compuerta, general: l.general })),
     sin_asignar: (r.sin_asignar || []).map((s: any) => ({ agent_id: s.agent_id, fecha: s.fecha, gest: s.gest, estado: s.estado })),
   };
+}
+
+// "General" del líder = lo mismo que reconoce el cierre (037): 70 % bloque Operación + 30 % bloque Novedades; si un bloque no tiene
+// resultados, el otro pesa 100 %. var_resumen_mes da general_operacion y var_novedades_mes da reconoce por líder.
+function generalLideres(r: any, nov: any): void {
+  if (!r || !Array.isArray(r.lideres_mes)) return;
+  const num = (x: unknown, d: number) => (x == null || !Number.isFinite(Number(x)) ? d : Number(x));
+  const bo = num(r.bloques_lider?.operacion, 0.7), bn = num(r.bloques_lider?.novedades, 0.3);
+  const pl: Record<string, any> = {}; for (const x of (nov?.por_lider || [])) pl[x.lider_uid] = x;
+  for (const l of r.lideres_mes) {
+    const so = l.general_operacion == null ? null : Number(l.general_operacion);
+    const sn = pl[l.lider_uid]?.reconoce == null ? null : Number(pl[l.lider_uid].reconoce);
+    const po = so == null ? 0 : (sn == null || bo + bn === 0 ? 1 : bo / (bo + bn));
+    const pn = sn == null ? 0 : 1 - po;
+    l.general = so == null && sn == null ? null : Math.round(((so ?? 0) * po + (sn ?? 0) * pn) * 10) / 10;
+  }
 }
 
 // Novedades (D-024/D-027): bloque aparte de var_novedades_mes; lista blanca sin dinero
@@ -230,6 +249,7 @@ Deno.serve(async (req: Request) => {
         const r = await rpc("var_resumen_mes", { p_mes: `${mes}-01`, p_dia: dia, p_desde: desde, p_hasta: hasta });
         let nov: any = null; let novErr = false;
         try { nov = await rpc("var_novedades_mes", { p_mes: `${mes}-01`, p_dia: dia, p_desde: desde, p_hasta: hasta }); } catch (e) { novErr = true; console.error("novedades:", (e as Error)?.message); }
+        generalLideres(r, nov);
         if (permitido("admin")) return json({ ok: true, ...r, novedades: nov, novedades_error: novErr });
         const p = proyectarMatriz(r); p.novedades = nov ? proyectarNovedades(nov) : null; p.novedades_error = novErr;
         const s = JSON.stringify(p);
@@ -643,7 +663,12 @@ Deno.serve(async (req: Request) => {
         const mes = String(body.mes || ""); if (!MES_RE.test(mes)) return json({ error: "mes inválido" }, 400);
         const desdeP = fechaOk(body.desde) && String(body.desde).slice(0, 7) === mes ? body.desde : null;   // rango dentro del mes (030)
         const hastaP = fechaOk(body.hasta) && String(body.hasta).slice(0, 7) === mes ? body.hasta : null;
-        const calc = await rpc("var_calcular_mes", { p_mes: `${mes}-01`, p_desde: desdeP, p_hasta: hastaP });
+        // El cálculo de un mes completo puede pasarse del tiempo máximo cuando la base está fría: se reintenta (038 sube además su tope a 30 s).
+        let calc: any = null;
+        for (let i = 0; ; i++) {
+          try { calc = await rpc("var_calcular_mes", { p_mes: `${mes}-01`, p_desde: desdeP, p_hasta: hastaP }); break; }
+          catch (e: any) { if (e?.pg === "57014" && i < 2) continue; throw e; }
+        }
         let reemplazos: any[] = []; try { reemplazos = await rpc("var_reemplazos_mes", { p_mes: `${mes}-01` }); } catch (e) { console.error("reemplazos:", (e as Error)?.message); }
         return json({ ok: true, ...calc, reemplazos });   // rendimiento del reemplazo: informativo, no entra al pago (D-036)
       }
@@ -692,6 +717,22 @@ Deno.serve(async (req: Request) => {
         const norm = await rpc("var_norm", { s: nombre });
         await insert("var_agente_alias", { agent_id, nombre_norm: norm, desde: body.desde && FECHA_RE.test(body.desde) ? body.desde : "2026-07-24", creado_por: uid });
         return json({ ok: true, nombre_norm: norm });
+      }
+      case "manual_set": {      // multiplicador de auditoría digitado por Administración (reglamento K2) — SOLO admin
+        if (!permitido("admin")) return negar();
+        const mes = String(body.mes || ""); if (!MES_RE.test(mes)) return json({ error: "mes inválido" }, 400);
+        const tipo = String(body.tipo || ""); const id = String(body.id || "");
+        if ((tipo !== "agente" && tipo !== "lider") || !id || id.length > 80) return json({ error: "persona inválida" }, 400);
+        if (!("valor" in body)) return json({ error: "falta el valor (vacío = dejarlo pendiente)" }, 400);
+        let valor: number | null = null;
+        if (body.valor !== null && String(body.valor).trim() !== "") {
+          const txt = String(body.valor).trim();
+          if (!/^\d{1,3}([.,]\d)?$/.test(txt)) return json({ error: "escribe un número de 0 a 150, con máximo un decimal" }, 400);
+          valor = Number(txt.replace(",", "."));
+          if (!Number.isFinite(valor) || valor < 0 || valor > 150) return json({ error: "el multiplicador va de 0 a 150 %" }, 400);
+        }
+        const mid = await rpc("var_manual_set", { p_mes: `${mes}-01`, p_sujeto_tipo: tipo, p_sujeto_id: id, p_clave: "multiplicador", p_valor: valor, p_actor: uid });
+        return json({ ok: true, id: mid, valor });
       }
       case "config_get": {
         if (!permitido("admin")) return negar();
