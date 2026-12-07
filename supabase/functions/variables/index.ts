@@ -156,7 +156,7 @@ function proyectarMatriz(r: any): any {
     agentes: (r.agentes || []).map((a: any) => ({
       agent_id: a.agent_id, nombre: a.nombre, cargo_permanente: a.cargo_permanente, cargo_hoy: a.cargo_hoy, turno_hoy: a.turno_hoy, asignado_hasta: a.asignado_hasta,
       dia: diaX(a.dia), auditoria: aud(a.auditoria), errores: a.errores, tardes: a.tardes,
-      dia_bloques: Array.isArray(a.dia_bloques) ? a.dia_bloques.map((x: any) => ({ ...diaX(x), bloque: x.bloque, desde_hh: x.desde_hh, hasta_hh: x.hasta_hh })) : null,   // dos cargos en la jornada (033)
+      dia_bloques: Array.isArray(a.dia_bloques) ? a.dia_bloques.map((x: any) => ({ ...diaX(x), bloque: x.bloque, desde_hh: x.desde_hh, hasta_hh: x.hasta_hh, vuelve_hh: x.vuelve_hh })) : null,   // dos cargos en la jornada (033)
       cargos: (a.cargos || []).map(cargo), dias: (a.dias || []).map(dia),
     })),
     consolidado: cons, consolidado_dia: consDia,
@@ -297,7 +297,7 @@ Deno.serve(async (req: Request) => {
       case "asignaciones": {
         const fecha = String(body.fecha || "");
         if (!FECHA_RE.test(fecha)) return json({ error: "fecha inválida" }, 400);
-        const rows = await getRows(`var_asignacion?vigente=is.true&fecha=eq.${fecha}&select=agent_id,turno,estado,es_na,lider_uid,replicada,creado_en,creado_por,revisada_por,revisada_en,bloque,desde_hh,lider:var_usuarios!var_asignacion_lider_uid_fkey(nombre)&order=agent_id.asc,bloque.asc`);
+        const rows = await getRows(`var_asignacion?vigente=is.true&fecha=eq.${fecha}&select=agent_id,turno,estado,es_na,lider_uid,replicada,creado_en,creado_por,revisada_por,revisada_en,bloque,desde_hh,hasta_hh,lider:var_usuarios!var_asignacion_lider_uid_fkey(nombre)&order=agent_id.asc,bloque.asc`);
         const seg: Record<string, any> = {};   // segundo cargo del día (033), por agente
         for (const a of rows) if (a.bloque === 2) seg[a.agent_id] = a;
         // meta (028/029): réplica sin ajustes, réplica revisada (confirmada sin cambios) o último ajuste manual (quién y cuándo)
@@ -308,7 +308,7 @@ Deno.serve(async (req: Request) => {
         const meta = { replicadas: rows.filter((a: any) => a.replicada && a.bloque !== 2).length, manuales: manuales.filter((a: any) => a.bloque !== 2).length, ajuste_por: ult ? await nombreDe(ult.creado_por) : "", ajuste_en: ult ? ult.creado_en : null,
                        revisada_por: !ult && rev ? await nombreDe(rev.revisada_por) : "", revisada_en: !ult && rev ? rev.revisada_en : null };
         return json({ ok: true, fecha, meta, asignaciones: rows.filter((a: any) => a.bloque !== 2).map((a: any) => ({ agent_id: a.agent_id, turno: a.turno, estado: a.estado, es_na: a.es_na, lider_uid: a.lider_uid, lider: a.lider?.nombre || "", replicada: a.replicada,
-          estado2: seg[a.agent_id]?.estado || "", cambio: hhTxt(seg[a.agent_id]?.desde_hh) })) });
+          estado2: seg[a.agent_id]?.estado || "", cambio: hhTxt(seg[a.agent_id]?.desde_hh), hasta: hhTxt(seg[a.agent_id]?.hasta_hh) })) });
       }
 
       case "asignar": {
@@ -317,15 +317,18 @@ Deno.serve(async (req: Request) => {
         const items = Array.isArray(body.items) ? body.items.slice(0, 200) : [];
         if (!FECHA_RE.test(fecha)) return json({ error: "fecha inválida" }, 400);
         if (!items.length && body.confirmar !== true) return json({ error: "sin agentes" }, 400);   // confirmar=true: revisar una réplica sin cambios (029)
-        // Fechas anteriores a hoy: admin cambia todo (inputs/13); el líder solo puede cambiar el Estado (ausencia, incapacidad,
-        // vacaciones, o volver a "trabaja" con el cargo permanente) en días anteriores del mes en curso (input 39: la incapacidad
-        // no siempre llega el mismo día). El cargo del día y el turno de un día pasado siguen siendo de Administración.
+        // Fechas anteriores a hoy: admin cambia todo (inputs/13). El líder, en días anteriores del mes en curso, puede cambiar el
+        // Estado (ausencia, incapacidad, vacaciones, o volver a "trabaja" con el cargo permanente; input 39) y el segundo cargo con
+        // sus horas Desde/Hasta (input 40: ajustar las horas según el cargo en que estuvo cada agente). El cargo del día y el turno
+        // de un día pasado siguen siendo de Administración.
         const hoyCol = await rpc("var_hoy_col", {});
         const pasadoLider = fecha < hoyCol && !permitido("admin");
         if (pasadoLider && fecha.slice(0, 7) !== String(hoyCol).slice(0, 7)) return json({ error: "solo un administrador puede modificar días de meses anteriores" }, 403);
         if (pasadoLider && !items.length) return json({ error: "sin agentes" }, 400);
         const previas: Record<string, any> = {};
-        if (pasadoLider) for (const a of await getRows(`var_asignacion?vigente=is.true&bloque=eq.1&fecha=eq.${fecha}&select=agent_id,turno,estado,lider_uid`)) previas[a.agent_id] = a;
+        if (pasadoLider) for (const a of await getRows(`var_asignacion?vigente=is.true&bloque=eq.1&fecha=eq.${fecha}&select=agent_id,turno,estado,es_na,lider_uid`)) previas[a.agent_id] = a;
+        const previas2: Record<string, any> = {};   // segundo cargo que ya tenía el día (para no dejar que el líder ponga o cambie "Apoyo otra área" en días anteriores)
+        if (pasadoLider) for (const a of await getRows(`var_asignacion?vigente=is.true&bloque=eq.2&fecha=eq.${fecha}&select=agent_id,estado,desde_hh,hasta_hh`)) previas2[a.agent_id] = a;
         // Tras el cierre de datos del mes solo escribe admin (diseño §5.6).
         const estado = await rpc("var_estado_mes", { p_mes: fecha.slice(0, 7) + "-01" });
         if (estado !== "abierto" && !permitido("admin")) return json({ error: `el mes está ${estado}: solo un administrador puede corregirlo` }, 403);
@@ -339,16 +342,27 @@ Deno.serve(async (req: Request) => {
           if (!agent_id || (!esNa && !ESTADOS.has(est))) { out.push({ agent_id, error: "estado inválido" }); continue; }
           // Segundo cargo de la jornada (033): cargo distinto + hora de cambio en punto o y media
           const est2 = it.estado2 == null || it.estado2 === "" ? null : String(it.estado2);
-          const cambio = est2 ? hhDe(it.cambio) : null;
+          const cambio = est2 ? hhDe(it.cambio) : null;          // "Desde" del segundo cargo
+          const hastaTxt = it.hasta == null ? "" : String(it.hasta).trim();
+          const hasta = est2 && hastaTxt ? hhDe(hastaTxt) : null;   // "Hasta" del segundo cargo (040); vacío = hasta el final de la jornada (registros anteriores a la 040)
           if (est2 && (!ESTADOS.has(est2) || AUSENCIAS.has(est2))) { out.push({ agent_id, error: "segundo cargo inválido" }); continue; }
-          if (est2 && cambio == null) { out.push({ agent_id, error: "falta la hora de cambio del segundo cargo (en punto o y media)" }); continue; }
+          if (est2 && (cambio == null || (hastaTxt !== "" && hasta == null))) { out.push({ agent_id, error: "el segundo cargo necesita la hora Desde y la hora Hasta (en punto o y media)" }); continue; }
+          if (est2 && hasta != null && hasta <= cambio!) { out.push({ agent_id, error: "la hora Hasta del segundo cargo debe ser posterior a la hora Desde" }); continue; }
           let firma = lider;
           if (pasadoLider) {
             const prev = previas[agent_id];
             const marca = !esNa && AUSENCIAS.has(est);                         // pasa a ausencia, incapacidad o vacaciones
             const vuelve = esNa && !!prev && AUSENCIAS.has(prev.estado);       // vuelve a "trabaja" con su cargo permanente
             if (!prev) { out.push({ agent_id, error: "ese día la persona no tenía asignación: el cambio lo hace Administración" }); continue; }   // el líder no crea días pasados
-            if (est2 || !(marca || vuelve)) { out.push({ agent_id, error: "en días anteriores el líder solo puede cambiar el Estado (trabaja, ausencia, incapacidad o vacaciones)" }); continue; }
+            // mismo primer cargo que ya tenía el día: el líder puede poner, cambiar o quitar el segundo cargo y sus horas (040)
+            const mismoPrimero = !AUSENCIAS.has(prev.estado) && ((esNa && !!prev.es_na) || (!esNa && !prev.es_na && est === prev.estado));
+            if (!(mismoPrimero || ((marca || vuelve) && !est2))) { out.push({ agent_id, error: "en días anteriores el líder puede cambiar el Estado y el segundo cargo con sus horas; el cargo del día y el turno los cambia Administración" }); continue; }
+            // "Apoyo otra área" en días anteriores solo lo registra Administración (decisión de Daniel, 7-dic-2026): no se mide ni descuenta pago
+            // Si el día tiene (o tendría) apoyo como cargo del día o como segundo cargo, el líder no puede poner, cambiar ni quitar el segundo cargo.
+            const p2 = previas2[agent_id];
+            const igual2 = (p2 ? p2.estado : null) === est2 && (!est2 || (p2.desde_hh === cambio && (p2.hasta_hh ?? null) === hasta));
+            if ((est2 === "apoyo" || p2?.estado === "apoyo" || prev.estado === "apoyo") && !igual2) {
+              out.push({ agent_id, error: "en días anteriores, lo que toca Apoyo otra área solo lo cambia Administración" }); continue; }
             if (marca && !AUSENCIAS.has(prev.estado)) {   // pasar un día trabajado a ausencia: solo si ese día no hubo gestiones
               let n = 0; try { n = Number(await rpc("var_gestiones_dia", { p_agent_id: agent_id, p_fecha: fecha })) || 0; } catch (_e) { n = -1; }
               if (n !== 0) { out.push({ agent_id, error: n > 0 ? `ese día la persona registró ${n} gestiones: el cambio de Estado lo hace Administración` : "no fue posible verificar las gestiones de ese día; intenta de nuevo" }); continue; }
@@ -356,7 +370,7 @@ Deno.serve(async (req: Request) => {
             turno = prev.turno; firma = prev.lider_uid;                        // el día conserva su turno y su líder
           }
           if (turno !== "M" && turno !== "T") { out.push({ agent_id, error: "turno inválido" }); continue; }
-          try { const id = await rpc("var_asignar", { p_fecha: fecha, p_agent_id: agent_id, p_turno: turno, p_estado: est, p_lider: firma, p_actor: uid, p_es_na: esNa, p_estado2: est2, p_cambio_hh: cambio }); out.push({ agent_id, id }); }
+          try { const id = await rpc("var_asignar", { p_fecha: fecha, p_agent_id: agent_id, p_turno: turno, p_estado: est, p_lider: firma, p_actor: uid, p_es_na: esNa, p_estado2: est2, p_cambio_hh: cambio, p_hasta_hh: hasta }); out.push({ agent_id, id }); }
           catch (e: any) { out.push({ agent_id, error: e.message, conflicto: e.pg === "23505" }); }
         }
         const conflicto = out.some((o) => o.conflicto);
