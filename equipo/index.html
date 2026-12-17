@@ -172,8 +172,10 @@ function pintarTabs(){var vis=TABS.filter(function(t){return t[2].indexOf(yo.rol
   ({resumen:vResumen,auditoria:function(){return yo.rol==="equipo"?vIndicador():vAuditoria()},errores:vErrores,asignacion:vAsignacion,config:vConfig,admin:vAdmin,pago:vPago}[tab]||vIndicador)()}
 
 // ---------- Resumen: Hoy + Acumulado, Real · Meta · Cumplimiento, ordenado por cumplimiento general ----------
-var R=null,mesSel=mesISO(),diaSel=null,rangoD=null,rangoH=null,resTimer=null;   // rangoD/rangoH: filtro de fechas de la tabla mensual (null = acumulado del mes)
-async function cargarResumen(){var body={mes:mesSel};if(diaSel)body.dia=diaSel;if(rangoD&&rangoH){body.desde=rangoD;body.hasta=rangoH}R=await api("matriz",body);return R}
+var R=null,mesSel=mesISO(),diaSel=null,rangoD=null,rangoH=null,resTimer=null,resUlt=0;   // rangoD/rangoH: filtro de fechas de la tabla mensual (null = acumulado del mes)
+// Alivio de carga (17-dic-2026): el refresco automático (auto) usa el cálculo que el servidor comparte entre todos y no reintenta si falla;
+// lo que pide la persona (entrar a la pestaña, cambiar mes, día o rango) siempre se calcula de nuevo (fresco).
+async function cargarResumen(auto){var body={mes:mesSel};if(diaSel)body.dia=diaSel;if(rangoD&&rangoH){body.desde=rangoD;body.hasta=rangoH}if(!auto)body.fresco=true;R=await api("matriz",body,auto?1:0);resUlt=Date.now();return R}
 function finMes(mes){return new Date(Date.UTC(+mes.slice(0,4),+mes.slice(5,7),0)).toISOString().slice(0,10)}
 function nP(n,d,cumpl){var k=cumpl==null?'n':cumpl>=100?'g':cumpl>=90?'y':'r';return '<b>'+n+'</b> <span class="pill '+k+'" style="min-width:48px">'+(d?fmt(n*100/d,0)+'%':'—')+'</span>'}
 function cEf(r,m){if(!m||!r.gest)return null;return Math.min(150,Math.round((r.conf+r.canc)/r.gest*100/m*1000)/10)}
@@ -237,8 +239,9 @@ async function vResumen(){var hoy=hoyISO();main.innerHTML='<div class="card"><di
   $("ftodos").onclick=function(){FIL.ag=[];guardarFil();pintarChips();pintarTablas()};pintarChips();
   $("rap").onclick=function(){var d=$("rd").value,hh=$("rh").value;if(!d||!hh)return;if(d>hh){var x=d;d=hh;hh=x}rangoD=d;rangoH=hh;mesSel=d.slice(0,7);$("mes").value=mesSel;pintarResumen()};
   $("rmes").onclick=function(){rangoD=null;rangoH=null;mesSel=mesISO();vResumen()};
-  await pintarResumen();if(resTimer)clearInterval(resTimer);resTimer=setInterval(function(){if(tab==="resumen")pintarResumen()},60000)}
-async function pintarResumen(){try{await cargarResumen()}catch(e){$("t1").innerHTML='<div class="card"><span class="err">'+esc(e.message)+'</span></div>';return}
+  await pintarResumen();if(resTimer)clearInterval(resTimer);resTimer=setInterval(function(){if(tab==="resumen"&&!document.hidden)pintarResumen(true)},120000)}   // cada 2 minutos y solo con la pestaña a la vista
+document.addEventListener("visibilitychange",function(){if(!document.hidden&&yo&&tab==="resumen"&&resTimer&&Date.now()-resUlt>120000)pintarResumen(true)});   // al volver a la pestaña, se pone al día
+async function pintarResumen(auto){try{await cargarResumen(auto)}catch(e){$("t1").innerHTML='<div class="card"><span class="err">'+esc(e.message)+'</span></div>';return}
   $("meta").textContent="Acumulado hasta "+(R.hasta||"")+" · actualizado "+new Date().toLocaleTimeString("es-CO",{hour:"2-digit",minute:"2-digit"});
   var ban="";if(R.mes===mesISO()&&R.asignaciones_hoy===0){var hh=new Date(Date.now()-5*3600000).getUTCHours();if(hh>=7)ban+='<div class="banner warn">Hoy todavía no hay asignación del día. Sin asignación, el día no se mide.</div>'}
   if(R.sin_asignar&&R.sin_asignar.length)ban+='<div class="banner info">Hay '+R.sin_asignar.length+' día(s) con gestiones sin asignación o marcados como ausencia. Revísalos en Asignación del agente.</div>';

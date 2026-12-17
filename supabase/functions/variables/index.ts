@@ -93,9 +93,19 @@ async function nombresUsuarios(): Promise<Record<string, string>> {
   return out;
 }
 
+// Alivio de carga (17-dic-2026): la lista de orígenes se leía de la base en CADA petición (y en cada preflight); ahora se guarda
+// 10 minutos en la memoria de la función. Si la lectura falla se conserva la última lista buena y se reintenta al minuto.
+let ORIGENES: { t: number; v: string[] } | null = null;
 async function origenes(): Promise<string[]> {
-  try { const v = await cfg("variables_origins"); const a = JSON.parse(v || ""); if (Array.isArray(a) && a.length) return a.filter((x) => typeof x === "string"); } catch (_) { /* default */ }
-  return DEFAULT_ORIGINS;
+  const ahora = Date.now();
+  if (ORIGENES && ahora - ORIGENES.t < 600_000) return ORIGENES.v;
+  try {
+    const rows = await getRows(`app_config?key=eq.variables_origins&select=value`);
+    const a = JSON.parse(rows[0]?.value || "");
+    if (Array.isArray(a) && a.length) { ORIGENES = { t: ahora, v: a.filter((x) => typeof x === "string") }; return ORIGENES.v; }
+  } catch (_) { /* última buena o default */ }
+  ORIGENES = { t: ahora - 540_000, v: ORIGENES ? ORIGENES.v : DEFAULT_ORIGINS };
+  return ORIGENES.v;
 }
 function corsHeaders(origin: string, allowed: string[]): Record<string, string> {
   const ok = allowed.includes(origin);
@@ -111,6 +121,7 @@ function corsHeaders(origin: string, allowed: string[]): Record<string, string> 
 async function getUser(token: string): Promise<{ id: string; email?: string } | null> {
   if (!token || token === SR) return null;
   const r = await fetch(`${SURL}/auth/v1/user`, { headers: { apikey: SR, Authorization: `Bearer ${token}` } });
+  if (r.status >= 500) throw new Error(`auth ${r.status}`);   // Auth caído u ocupado: no es una sesión inválida
   if (!r.ok) return null;
   const u = await r.json();
   return u && typeof u.id === "string" && u.id ? u : null;   // la anon key no tiene "sub" → Auth responde 401
@@ -195,6 +206,37 @@ function proyectarNovedades(n: any): any {
     sin_asignar: (n?.sin_asignar || []).map((s: any) => ({ agent_id: s.agent_id, nombre: s.nombre, fecha: s.fecha, intentos: s.intentos })) };
 }
 
+// ---------- Resumen del mes compartido (alivio de carga, 17-dic-2026) ----------
+// Cada pestaña abierta en Resumen pedía el cálculo completo del mes cada minuto (var_resumen_mes + var_novedades_mes, 1 a 8 s de base
+// cada vez). Ahora el resultado se guarda 50 s en la memoria de la función y lo comparten todas las personas que piden lo mismo
+// (mismo mes, día y rango); las peticiones simultáneas esperan el mismo cálculo en vez de lanzar otro. Se guarda el resultado
+// completo y la lista blanca por rol se aplica en cada respuesta, igual que antes. Cualquier acción que escribe vacía la memoria.
+const MATRIZ_TTL = 50_000;
+type MatrizDatos = { r: any; nov: any; novErr: boolean };
+const matrizMem = new Map<string, { t: number; p: Promise<MatrizDatos> }>();
+function matrizDatos(args: { p_mes: string; p_dia: string | null; p_desde: string | null; p_hasta: string | null }, fresco: boolean): Promise<MatrizDatos> {
+  const k = JSON.stringify(args), ahora = Date.now();
+  const c = matrizMem.get(k);
+  if (c && !fresco && ahora - c.t < MATRIZ_TTL) return c.p;
+  for (const [kk, v] of matrizMem) if (ahora - v.t >= MATRIZ_TTL) matrizMem.delete(kk);
+  const ent = { t: ahora, p: null as unknown as Promise<MatrizDatos> };
+  ent.p = (async () => {
+    const r = await rpc("var_resumen_mes", args);
+    let nov: any = null; let novErr = false;
+    try { nov = await rpc("var_novedades_mes", args); } catch (e) { novErr = true; console.error("novedades:", (e as Error)?.message); }
+    generalLideres(r, nov);
+    if (novErr) ent.t = Date.now() - MATRIZ_TTL + 15_000;   // sin Novedades: se reintenta a los 15 s
+    return { r, nov, novErr };
+  })();
+  ent.p.catch(() => { if (matrizMem.get(k) === ent) matrizMem.delete(k); });   // un fallo no se guarda
+  matrizMem.set(k, ent);
+  return ent.p;
+}
+// Acciones que solo leen; cualquier otra vacía el Resumen guardado al terminar (una acción que falte aquí solo cuesta un cálculo de más).
+const SOLO_LECTURA = new Set(["yo", "matriz", "errores", "ordenes", "tiendas_agentes", "roster", "tiendas_pais", "tiendas", "asignaciones", "orden_contacto", "tipos_error",
+  "adjunto_url", "errores_dia", "informe", "nov_sin_gestion", "persona_correo", "personas_historico", "nov_sin_enlazar", "errores_mes", "lideres_semana", "lider_ausencias",
+  "puntualidad_mes", "medios", "aud_tablero", "aud_detalle", "dinero", "usuarios", "agentes", "config_get"]);
+
 const MES_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const FECHA_RE = /^\d{4}-\d{2}-\d{2}$/;
 const fechaOk = (x: unknown): x is string => typeof x === "string" && FECHA_RE.test(x) && !isNaN(Date.parse(x)) && new Date(x).toISOString().slice(0, 10) === x;   // fecha real (no 2026-13-45)
@@ -221,9 +263,11 @@ Deno.serve(async (req: Request) => {
   // 1) credencial
   const auth = req.headers.get("authorization") || "";
   const token = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
-  const user = await getUser(token);
+  let user: { id: string; email?: string } | null = null; let yo0: Usuario | null = null;
+  try { user = await getUser(token); if (user) yo0 = await getUsuario(user.id); }
+  catch (e) { console.error("identidad:", (e as Error)?.message); return json({ error: "el servidor está ocupado" }, 503); }
   if (!user) return json({ error: "no autenticado" }, 401);
-  const yo = await getUsuario(user.id);
+  const yo = yo0;
   if (!yo) return json({ error: "sin acceso: pide a un administrador que active tu usuario" }, 403);
 
   // 2) acción
@@ -246,10 +290,7 @@ Deno.serve(async (req: Request) => {
         const dia = fechaOk(body.dia) && body.dia.slice(0, 7) === mes ? body.dia : null;   // el día debe estar dentro del mes
         const desde = fechaOk(body.desde) ? body.desde : null;   // filtro de fechas de la tabla mensual
         const hasta = fechaOk(body.hasta) ? body.hasta : null;
-        const r = await rpc("var_resumen_mes", { p_mes: `${mes}-01`, p_dia: dia, p_desde: desde, p_hasta: hasta });
-        let nov: any = null; let novErr = false;
-        try { nov = await rpc("var_novedades_mes", { p_mes: `${mes}-01`, p_dia: dia, p_desde: desde, p_hasta: hasta }); } catch (e) { novErr = true; console.error("novedades:", (e as Error)?.message); }
-        generalLideres(r, nov);
+        const { r, nov, novErr } = await matrizDatos({ p_mes: `${mes}-01`, p_dia: dia, p_desde: desde, p_hasta: hasta }, body.fresco === true);
         if (permitido("admin")) return json({ ok: true, ...r, novedades: nov, novedades_error: novErr });
         const p = proyectarMatriz(r); p.novedades = nov ? proyectarNovedades(nov) : null; p.novedades_error = novErr;
         const s = JSON.stringify(p);
@@ -769,5 +810,7 @@ Deno.serve(async (req: Request) => {
     const status = pg === "23505" ? 409 : /^P00/.test(pg) || pg === "23514" || pg === "23503" ? 400 : 500;
     console.error("variables:", action, e?.message);
     return json({ error: e?.message || "error interno" }, status);
+  } finally {
+    if (!SOLO_LECTURA.has(action)) matrizMem.clear();   // tras escribir, el siguiente Resumen se calcula de nuevo
   }
 });
