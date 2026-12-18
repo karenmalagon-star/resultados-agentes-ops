@@ -93,9 +93,19 @@ async function nombresUsuarios(): Promise<Record<string, string>> {
   return out;
 }
 
+// Alivio de carga (17-dic-2026): la lista de orígenes se leía de la base en CADA petición (y en cada preflight); ahora se guarda
+// 10 minutos en la memoria de la función. Si la lectura falla se conserva la última lista buena y se reintenta al minuto.
+let ORIGENES: { t: number; v: string[] } | null = null;
 async function origenes(): Promise<string[]> {
-  try { const v = await cfg("variables_origins"); const a = JSON.parse(v || ""); if (Array.isArray(a) && a.length) return a.filter((x) => typeof x === "string"); } catch (_) { /* default */ }
-  return DEFAULT_ORIGINS;
+  const ahora = Date.now();
+  if (ORIGENES && ahora - ORIGENES.t < 600_000) return ORIGENES.v;
+  try {
+    const rows = await getRows(`app_config?key=eq.variables_origins&select=value`);
+    const a = JSON.parse(rows[0]?.value || "");
+    if (Array.isArray(a) && a.length) { ORIGENES = { t: ahora, v: a.filter((x) => typeof x === "string") }; return ORIGENES.v; }
+  } catch (_) { /* última buena o default */ }
+  ORIGENES = { t: ahora - 540_000, v: ORIGENES ? ORIGENES.v : DEFAULT_ORIGINS };
+  return ORIGENES.v;
 }
 function corsHeaders(origin: string, allowed: string[]): Record<string, string> {
   const ok = allowed.includes(origin);
@@ -111,6 +121,7 @@ function corsHeaders(origin: string, allowed: string[]): Record<string, string> 
 async function getUser(token: string): Promise<{ id: string; email?: string } | null> {
   if (!token || token === SR) return null;
   const r = await fetch(`${SURL}/auth/v1/user`, { headers: { apikey: SR, Authorization: `Bearer ${token}` } });
+  if (r.status >= 500) throw new Error(`auth ${r.status}`);   // Auth caído u ocupado: no es una sesión inválida
   if (!r.ok) return null;
   const u = await r.json();
   return u && typeof u.id === "string" && u.id ? u : null;   // la anon key no tiene "sub" → Auth responde 401
@@ -156,7 +167,7 @@ function proyectarMatriz(r: any): any {
     agentes: (r.agentes || []).map((a: any) => ({
       agent_id: a.agent_id, nombre: a.nombre, cargo_permanente: a.cargo_permanente, cargo_hoy: a.cargo_hoy, turno_hoy: a.turno_hoy, asignado_hasta: a.asignado_hasta,
       dia: diaX(a.dia), auditoria: aud(a.auditoria), errores: a.errores, tardes: a.tardes,
-      dia_bloques: Array.isArray(a.dia_bloques) ? a.dia_bloques.map((x: any) => ({ ...diaX(x), bloque: x.bloque, desde_hh: x.desde_hh, hasta_hh: x.hasta_hh, vuelve_hh: x.vuelve_hh })) : null,   // dos cargos en la jornada (033)
+      dia_bloques: Array.isArray(a.dia_bloques) ? a.dia_bloques.map((x: any) => ({ ...diaX(x), bloque: x.bloque, desde_hh: x.desde_hh, hasta_hh: x.hasta_hh, vuelve_hh: x.vuelve_hh, desde_min: x.desde_min ?? null, hasta_min: x.hasta_min ?? null, vuelve_min: x.vuelve_min ?? null })) : null,   // dos cargos en la jornada (033)
       cargos: (a.cargos || []).map(cargo), dias: (a.dias || []).map(dia),
     })),
     consolidado: cons, consolidado_dia: consDia,
@@ -195,12 +206,45 @@ function proyectarNovedades(n: any): any {
     sin_asignar: (n?.sin_asignar || []).map((s: any) => ({ agent_id: s.agent_id, nombre: s.nombre, fecha: s.fecha, intentos: s.intentos })) };
 }
 
+// ---------- Resumen del mes compartido (alivio de carga, 17-dic-2026) ----------
+// Cada pestaña abierta en Resumen pedía el cálculo completo del mes cada minuto (var_resumen_mes + var_novedades_mes, 1 a 8 s de base
+// cada vez). Ahora el resultado se guarda 50 s en la memoria de la función y lo comparten todas las personas que piden lo mismo
+// (mismo mes, día y rango); las peticiones simultáneas esperan el mismo cálculo en vez de lanzar otro. Se guarda el resultado
+// completo y la lista blanca por rol se aplica en cada respuesta, igual que antes. Cualquier acción que escribe vacía la memoria.
+const MATRIZ_TTL = 50_000;
+type MatrizDatos = { r: any; nov: any; novErr: boolean };
+const matrizMem = new Map<string, { t: number; p: Promise<MatrizDatos> }>();
+function matrizDatos(args: { p_mes: string; p_dia: string | null; p_desde: string | null; p_hasta: string | null }, fresco: boolean): Promise<MatrizDatos> {
+  const k = JSON.stringify(args), ahora = Date.now();
+  const c = matrizMem.get(k);
+  if (c && !fresco && ahora - c.t < MATRIZ_TTL) return c.p;
+  for (const [kk, v] of matrizMem) if (ahora - v.t >= MATRIZ_TTL) matrizMem.delete(kk);
+  const ent = { t: ahora, p: null as unknown as Promise<MatrizDatos> };
+  ent.p = (async () => {
+    const r = await rpc("var_resumen_mes", args);
+    let nov: any = null; let novErr = false;
+    try { nov = await rpc("var_novedades_mes", args); } catch (e) { novErr = true; console.error("novedades:", (e as Error)?.message); }
+    generalLideres(r, nov);
+    if (novErr) ent.t = Date.now() - MATRIZ_TTL + 15_000;   // sin Novedades: se reintenta a los 15 s
+    return { r, nov, novErr };
+  })();
+  ent.p.catch(() => { if (matrizMem.get(k) === ent) matrizMem.delete(k); });   // un fallo no se guarda
+  matrizMem.set(k, ent);
+  return ent.p;
+}
+// Acciones que solo leen; cualquier otra vacía el Resumen guardado al terminar (una acción que falte aquí solo cuesta un cálculo de más).
+const SOLO_LECTURA = new Set(["yo", "matriz", "errores", "ordenes", "tiendas_agentes", "roster", "tiendas_pais", "tiendas", "asignaciones", "orden_contacto", "tipos_error",
+  "adjunto_url", "errores_dia", "informe", "nov_sin_gestion", "persona_correo", "personas_historico", "nov_sin_enlazar", "errores_mes", "lideres_semana", "lider_ausencias",
+  "puntualidad_mes", "medios", "aud_tablero", "aud_detalle", "dinero", "usuarios", "agentes", "config_get"]);
+
 const MES_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const FECHA_RE = /^\d{4}-\d{2}-\d{2}$/;
 const fechaOk = (x: unknown): x is string => typeof x === "string" && FECHA_RE.test(x) && !isNaN(Date.parse(x)) && new Date(x).toISOString().slice(0, 10) === x;   // fecha real (no 2026-13-45)
-// Media hora del día (033): "09:30" <-> 19. Solo horas en punto o y media.
-const hhDe = (x: unknown): number | null => { const m = typeof x === "string" ? /^([01]?\d|2[0-3]):(00|30)$/.exec(x.trim()) : null; return m ? Number(m[1]) * 2 + (m[2] === "30" ? 1 : 0) : null; };
-const hhTxt = (h: number | null | undefined): string => h == null ? "" : `${String(Math.floor(h / 2)).padStart(2, "0")}:${h % 2 ? "30" : "00"}`;
+// Hora exacta del segundo cargo (044): "07:10" <-> 430 (minutos desde la medianoche).
+const minDe = (x: unknown): number | null => { const m = typeof x === "string" ? /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(x.trim()) : null; return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
+const minTxt = (m: number | null | undefined): string => m == null ? "" : `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+// minutos de una fila guardada: los exactos si existen; si no, sus medias horas (registros anteriores a la 044 y réplicas)
+const minFila = (min: number | null | undefined, hh: number | null | undefined): number | null => min != null ? min : (hh != null ? hh * 30 : null);
 const AUSENCIAS = new Set(["ausencia", "incapacidad", "vacaciones"]);
 const ESTADOS = new Set(["verificacion", "v_historica", "novedades", "agente_whatsapp", "apoyo", "ausencia", "incapacidad", "vacaciones"]);
 const PERMANENTES = ["verificacion", "v_historica", "novedades", "agente_whatsapp"];
@@ -221,9 +265,11 @@ Deno.serve(async (req: Request) => {
   // 1) credencial
   const auth = req.headers.get("authorization") || "";
   const token = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
-  const user = await getUser(token);
+  let user: { id: string; email?: string } | null = null; let yo0: Usuario | null = null;
+  try { user = await getUser(token); if (user) yo0 = await getUsuario(user.id); }
+  catch (e) { console.error("identidad:", (e as Error)?.message); return json({ error: "el servidor está ocupado" }, 503); }
   if (!user) return json({ error: "no autenticado" }, 401);
-  const yo = await getUsuario(user.id);
+  const yo = yo0;
   if (!yo) return json({ error: "sin acceso: pide a un administrador que active tu usuario" }, 403);
 
   // 2) acción
@@ -246,12 +292,19 @@ Deno.serve(async (req: Request) => {
         const dia = fechaOk(body.dia) && body.dia.slice(0, 7) === mes ? body.dia : null;   // el día debe estar dentro del mes
         const desde = fechaOk(body.desde) ? body.desde : null;   // filtro de fechas de la tabla mensual
         const hasta = fechaOk(body.hasta) ? body.hasta : null;
-        const r = await rpc("var_resumen_mes", { p_mes: `${mes}-01`, p_dia: dia, p_desde: desde, p_hasta: hasta });
-        let nov: any = null; let novErr = false;
-        try { nov = await rpc("var_novedades_mes", { p_mes: `${mes}-01`, p_dia: dia, p_desde: desde, p_hasta: hasta }); } catch (e) { novErr = true; console.error("novedades:", (e as Error)?.message); }
-        generalLideres(r, nov);
-        if (permitido("admin")) return json({ ok: true, ...r, novedades: nov, novedades_error: novErr });
-        const p = proyectarMatriz(r); p.novedades = nov ? proyectarNovedades(nov) : null; p.novedades_error = novErr;
+        // Vista normal (mes, sin día ni rango): se lee lo que la base ya tiene guardado (041). La base lo recalcula cuando llega
+        // información (cron cada 10 min) o cuando alguien guarda un cambio; aquí no se calcula nada salvo que esté desactualizado.
+        // Con día o rango: cálculo al pedirlo, compartido 50 s en memoria.
+        let r: any, nov: any, novErr: boolean, calculado_en: string | null = null;
+        if (!dia && !desde && !hasta) {
+          const g = await rpc("var_resumen_leer", { p_mes: `${mes}-01` });
+          r = g.resumen; nov = g.novedades; novErr = g.novedades_error === true; calculado_en = g.calculado_en || null;
+          generalLideres(r, nov);
+        } else {
+          ({ r, nov, novErr } = await matrizDatos({ p_mes: `${mes}-01`, p_dia: dia, p_desde: desde, p_hasta: hasta }, body.fresco === true));
+        }
+        if (permitido("admin")) return json({ ok: true, ...r, novedades: nov, novedades_error: novErr, calculado_en });
+        const p = proyectarMatriz(r); p.novedades = nov ? proyectarNovedades(nov) : null; p.novedades_error = novErr; p.calculado_en = calculado_en;
         const s = JSON.stringify(p);
         if (PROHIBIDO.test(s)) { console.error("proyeccion: palabra prohibida detectada; se responde 500 sin cuerpo"); return new Response(null, { status: 500, headers: CORS }); }
         return new Response(JSON.stringify({ ok: true, ...p }), { status: 200, headers: { ...CORS, "content-type": "application/json" } });
@@ -297,7 +350,7 @@ Deno.serve(async (req: Request) => {
       case "asignaciones": {
         const fecha = String(body.fecha || "");
         if (!FECHA_RE.test(fecha)) return json({ error: "fecha inválida" }, 400);
-        const rows = await getRows(`var_asignacion?vigente=is.true&fecha=eq.${fecha}&select=agent_id,turno,estado,es_na,lider_uid,replicada,creado_en,creado_por,revisada_por,revisada_en,bloque,desde_hh,hasta_hh,lider:var_usuarios!var_asignacion_lider_uid_fkey(nombre)&order=agent_id.asc,bloque.asc`);
+        const rows = await getRows(`var_asignacion?vigente=is.true&fecha=eq.${fecha}&select=agent_id,turno,estado,es_na,lider_uid,replicada,creado_en,creado_por,revisada_por,revisada_en,bloque,desde_hh,hasta_hh,desde_min,hasta_min,lider:var_usuarios!var_asignacion_lider_uid_fkey(nombre)&order=agent_id.asc,bloque.asc`);
         const seg: Record<string, any> = {};   // segundo cargo del día (033), por agente
         for (const a of rows) if (a.bloque === 2) seg[a.agent_id] = a;
         // meta (028/029): réplica sin ajustes, réplica revisada (confirmada sin cambios) o último ajuste manual (quién y cuándo)
@@ -308,7 +361,7 @@ Deno.serve(async (req: Request) => {
         const meta = { replicadas: rows.filter((a: any) => a.replicada && a.bloque !== 2).length, manuales: manuales.filter((a: any) => a.bloque !== 2).length, ajuste_por: ult ? await nombreDe(ult.creado_por) : "", ajuste_en: ult ? ult.creado_en : null,
                        revisada_por: !ult && rev ? await nombreDe(rev.revisada_por) : "", revisada_en: !ult && rev ? rev.revisada_en : null };
         return json({ ok: true, fecha, meta, asignaciones: rows.filter((a: any) => a.bloque !== 2).map((a: any) => ({ agent_id: a.agent_id, turno: a.turno, estado: a.estado, es_na: a.es_na, lider_uid: a.lider_uid, lider: a.lider?.nombre || "", replicada: a.replicada,
-          estado2: seg[a.agent_id]?.estado || "", cambio: hhTxt(seg[a.agent_id]?.desde_hh), hasta: hhTxt(seg[a.agent_id]?.hasta_hh) })) });
+          estado2: seg[a.agent_id]?.estado || "", cambio: minTxt(minFila(seg[a.agent_id]?.desde_min, seg[a.agent_id]?.desde_hh)), hasta: minTxt(minFila(seg[a.agent_id]?.hasta_min, seg[a.agent_id]?.hasta_hh)) })) });
       }
 
       case "asignar": {
@@ -328,7 +381,7 @@ Deno.serve(async (req: Request) => {
         const previas: Record<string, any> = {};
         if (pasadoLider) for (const a of await getRows(`var_asignacion?vigente=is.true&bloque=eq.1&fecha=eq.${fecha}&select=agent_id,turno,estado,es_na,lider_uid`)) previas[a.agent_id] = a;
         const previas2: Record<string, any> = {};   // segundo cargo que ya tenía el día (para no dejar que el líder ponga o cambie "Apoyo otra área" en días anteriores)
-        if (pasadoLider) for (const a of await getRows(`var_asignacion?vigente=is.true&bloque=eq.2&fecha=eq.${fecha}&select=agent_id,estado,desde_hh,hasta_hh`)) previas2[a.agent_id] = a;
+        if (pasadoLider) for (const a of await getRows(`var_asignacion?vigente=is.true&bloque=eq.2&fecha=eq.${fecha}&select=agent_id,estado,desde_hh,hasta_hh,desde_min,hasta_min`)) previas2[a.agent_id] = a;
         // Tras el cierre de datos del mes solo escribe admin (diseño §5.6).
         const estado = await rpc("var_estado_mes", { p_mes: fecha.slice(0, 7) + "-01" });
         if (estado !== "abierto" && !permitido("admin")) return json({ error: `el mes está ${estado}: solo un administrador puede corregirlo` }, 403);
@@ -340,13 +393,13 @@ Deno.serve(async (req: Request) => {
           const esNa = it.estado === "" || it.estado === "na" || it.estado == null;
           const est = esNa ? "verificacion" : String(it.estado);   // con es_na el servidor usa el cargo permanente
           if (!agent_id || (!esNa && !ESTADOS.has(est))) { out.push({ agent_id, error: "estado inválido" }); continue; }
-          // Segundo cargo de la jornada (033): cargo distinto + hora de cambio en punto o y media
+          // Segundo cargo de la jornada (033): cargo distinto + hora exacta de inicio y de fin (044), en minutos
           const est2 = it.estado2 == null || it.estado2 === "" ? null : String(it.estado2);
-          const cambio = est2 ? hhDe(it.cambio) : null;          // "Desde" del segundo cargo
+          const cambio = est2 ? minDe(it.cambio) : null;          // "Desde" del segundo cargo
           const hastaTxt = it.hasta == null ? "" : String(it.hasta).trim();
-          const hasta = est2 && hastaTxt ? hhDe(hastaTxt) : null;   // "Hasta" del segundo cargo (040); vacío = hasta el final de la jornada (registros anteriores a la 040)
+          const hasta = est2 && hastaTxt ? minDe(hastaTxt) : null;   // "Hasta" del segundo cargo (040); vacío = hasta el final de la jornada
           if (est2 && (!ESTADOS.has(est2) || AUSENCIAS.has(est2))) { out.push({ agent_id, error: "segundo cargo inválido" }); continue; }
-          if (est2 && (cambio == null || (hastaTxt !== "" && hasta == null))) { out.push({ agent_id, error: "el segundo cargo necesita la hora Desde y la hora Hasta (en punto o y media)" }); continue; }
+          if (est2 && (cambio == null || (hastaTxt !== "" && hasta == null))) { out.push({ agent_id, error: "el segundo cargo necesita la hora Desde, con hora y minutos (por ejemplo 07:10); la hora Hasta es opcional" }); continue; }
           if (est2 && hasta != null && hasta <= cambio!) { out.push({ agent_id, error: "la hora Hasta del segundo cargo debe ser posterior a la hora Desde" }); continue; }
           let firma = lider;
           if (pasadoLider) {
@@ -360,7 +413,7 @@ Deno.serve(async (req: Request) => {
             // "Apoyo otra área" en días anteriores solo lo registra Administración (decisión de Daniel, 7-dic-2026): no se mide ni descuenta pago
             // Si el día tiene (o tendría) apoyo como cargo del día o como segundo cargo, el líder no puede poner, cambiar ni quitar el segundo cargo.
             const p2 = previas2[agent_id];
-            const igual2 = (p2 ? p2.estado : null) === est2 && (!est2 || (p2.desde_hh === cambio && (p2.hasta_hh ?? null) === hasta));
+            const igual2 = (p2 ? p2.estado : null) === est2 && (!est2 || (minFila(p2.desde_min, p2.desde_hh) === cambio && minFila(p2.hasta_min, p2.hasta_hh) === hasta));
             if ((est2 === "apoyo" || p2?.estado === "apoyo" || prev.estado === "apoyo") && !igual2) {
               out.push({ agent_id, error: "en días anteriores, lo que toca Apoyo otra área solo lo cambia Administración" }); continue; }
             if (marca && !AUSENCIAS.has(prev.estado)) {   // pasar un día trabajado a ausencia: solo si ese día no hubo gestiones
@@ -370,7 +423,7 @@ Deno.serve(async (req: Request) => {
             turno = prev.turno; firma = prev.lider_uid;                        // el día conserva su turno y su líder
           }
           if (turno !== "M" && turno !== "T") { out.push({ agent_id, error: "turno inválido" }); continue; }
-          try { const id = await rpc("var_asignar", { p_fecha: fecha, p_agent_id: agent_id, p_turno: turno, p_estado: est, p_lider: firma, p_actor: uid, p_es_na: esNa, p_estado2: est2, p_cambio_hh: cambio, p_hasta_hh: hasta }); out.push({ agent_id, id }); }
+          try { const id = await rpc("var_asignar", { p_fecha: fecha, p_agent_id: agent_id, p_turno: turno, p_estado: est, p_lider: firma, p_actor: uid, p_es_na: esNa, p_estado2: est2, p_cambio_min: cambio, p_hasta_min: hasta }); out.push({ agent_id, id }); }
           catch (e: any) { out.push({ agent_id, error: e.message, conflicto: e.pg === "23505" }); }
         }
         const conflicto = out.some((o) => o.conflicto);
@@ -769,5 +822,7 @@ Deno.serve(async (req: Request) => {
     const status = pg === "23505" ? 409 : /^P00/.test(pg) || pg === "23514" || pg === "23503" ? 400 : 500;
     console.error("variables:", action, e?.message);
     return json({ error: e?.message || "error interno" }, status);
+  } finally {
+    if (!SOLO_LECTURA.has(action)) matrizMem.clear();   // tras escribir, el siguiente Resumen se calcula de nuevo
   }
 });
