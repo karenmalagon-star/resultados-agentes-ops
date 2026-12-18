@@ -136,6 +136,9 @@ async function getUsuario(uid: string): Promise<Usuario | null> {
 function proyectarMatriz(r: any): any {
   // metas de la persona cuando es nueva (046): solo números de metas, nada de dinero
   const mp = (x: any) => x ? ({ efectividad: x.efectividad ?? null, cancelacion: x.cancelacion ?? null, compuerta_ritmo: x.compuerta_ritmo ?? null }) : null;
+  // metas de nuevos por cargo (para colorear el detalle por tienda): solo estos cargos y estas llaves
+  const nvCargos = (c: any) => { const o: any = {}; for (const k of ["verificacion", "v_historica"]) if (c && c[k]) o[k] = { efectividad: c[k].efectividad ?? null, cancelacion: c[k].cancelacion ?? null };
+    if (c && c.novedades) o.novedades = { solucion: c.novedades.solucion ?? null, gestion_acida: c.novedades.gestion_acida ?? null, gestiones_hora: c.novedades.gestiones_hora ?? null }; return o; };
   const cargo = (c: any) => ({
     cargo: c.cargo, medible: c.medible, dias: c.dias, gest: c.gest, conf: c.conf, canc: c.canc, reprog: c.reprog, horas: c.horas,
     efectividad_real: c.efectividad_real, efectividad_cumpl: c.efectividad_cumpl,
@@ -165,7 +168,7 @@ function proyectarMatriz(r: any): any {
   const consDia = consolidar(r.consolidado_dia);   // fila del líder en la tabla de Hoy / Día (012)
   return {
     mes: r.mes, hoy: r.hoy, desde: r.desde, hasta: r.hasta, dia: r.dia, estado: r.estado, compuerta_ritmo: r.compuerta_ritmo, auditoria_meta_pct: r.auditoria_meta_pct, asignaciones_hoy: r.asignaciones_hoy,
-    nuevos: r.nuevos ? { dias: r.nuevos.dias, compuerta_ritmo: r.nuevos.compuerta_ritmo ?? null, auditoria_meta_pct: r.nuevos.auditoria_meta_pct ?? null } : null,   // metas de personas nuevas (046)
+    nuevos: r.nuevos ? { dias: r.nuevos.dias, compuerta_ritmo: r.nuevos.compuerta_ritmo ?? null, auditoria_meta_pct: r.nuevos.auditoria_meta_pct ?? null, cargos: nvCargos(r.nuevos.cargos) } : null,   // metas de personas nuevas (046)
     metas, lideres,
     agentes: (r.agentes || []).map((a: any) => ({
       agent_id: a.agent_id, nombre: a.nombre, cargo_permanente: a.cargo_permanente, cargo_hoy: a.cargo_hoy, turno_hoy: a.turno_hoy, asignado_hasta: a.asignado_hasta,

@@ -7,7 +7,10 @@
 --     que NO queda embebida en texto plano dentro de cron.job.
 -- Los dos crons de SQL puro (events-history-append, cohort-history-append) no cambian.
 
-select cron.schedule('sync-refresh-30m', '0,30 * * * *', $cmd$
+-- 18-dic-2026 (pedido de Daniel): Refresh se trae cada 10 minutos (antes :00 y :30). El trabajo conserva su nombre
+-- ('sync-refresh-30m') para no romper lo que lo referencia. Cada corrida tarda ~55 s; la función sigue saltándose las
+-- horas fuera de 6:00–22:00 de Colombia.
+select cron.schedule('sync-refresh-30m', '*/10 * * * *', $cmd$
   insert into public.cron_calls(req_id, fn)
   select net.http_post(
     url := 'https://sbiyedqpqtiqvlgentci.supabase.co/functions/v1/sync-refresh',
@@ -62,9 +65,26 @@ select cron.schedule('monitor-salud-30m', '15,45 * * * *', $cmd$
     body := '{}'::jsonb, timeout_milliseconds := 60000), 'monitor-salud';
 $cmd$);
 
--- Crons de SQL puro (sin cambios; los crea/mantiene el proyecto original):
---   events-history-append  '5,35 * * * *'  -> inserta en events_history
---   cohort-history-append  '30 12 * * *'   -> inserta en cohort_history
+-- Crons de SQL puro:
+--   cohort-history-append  '30 12 * * *'   -> inserta en cohort_history (sin cambios; lo mantiene el proyecto original)
+--   events-history-append: pasa al histórico permanente los eventos de la copia más reciente de Refresh.
+--     18-dic-2026: cada 10 minutos (minutos 4, 14, …, 54; antes :05 y :35), cuatro minutos después de cada traída,
+--     y dos antes del cálculo del Resumen (var-resumen-10m, minutos 6, 16, …). Además lee la copia una sola vez:
+--     antes la descomprimía de nuevo por cada evento (~9 s por corrida, 12.400 s acumulados); ahora tarda milisegundos.
+--     Comprobado el 18-dic: las dos consultas devuelven exactamente las mismas 4.046 filas.
+select cron.schedule('events-history-append', '4-54/10 * * * *', $cmd$
+with s as materialized (
+  select z.data->'agents' ag, z.data->'stores' st, z.data->'countries' co, z.data->'dates' dt, z.data->'reasons' re, z.data->'events' ev
+  from (select data from public.snapshot order by created_at desc limit 1) z)
+insert into public.events_history(order_id, type, agent, store, country, ev_date, halfhour, reason)
+select (e->>7)::bigint,(e->>5)::smallint,
+ (s.ag->>((e->>0)::int)),(s.st->>((e->>1)::int)),(s.co->>((e->>2)::int)),
+ ((s.dt->>((e->>3)::int)))::date,(e->>4)::smallint,
+ case when (e->>6)::int>=0 then (s.re->>((e->>6)::int)) else null end
+from s, jsonb_array_elements(s.ev) e
+where (e->>7) is not null
+on conflict (order_id,type,ev_date,halfhour) do nothing;
+$cmd$);
 
 -- Muestreo de presencia de agentes cada 5 min (gate horario 6:00-22:00 dentro de la funcion)
 select cron.schedule('sync-presence-5m', '*/5 * * * *', $cmd$
