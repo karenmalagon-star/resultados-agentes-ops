@@ -134,16 +134,21 @@ async function getUsuario(uid: string): Promise<Usuario | null> {
 
 // ---------- proyección por lista blanca (equipo / auditoria) ----------
 function proyectarMatriz(r: any): any {
+  // metas de la persona cuando es nueva (046): solo números de metas, nada de dinero
+  const mp = (x: any) => x ? ({ efectividad: x.efectividad ?? null, cancelacion: x.cancelacion ?? null, compuerta_ritmo: x.compuerta_ritmo ?? null }) : null;
+  // metas de nuevos por cargo (para colorear el detalle por tienda): solo estos cargos y estas llaves
+  const nvCargos = (c: any) => { const o: any = {}; for (const k of ["verificacion", "v_historica"]) if (c && c[k]) o[k] = { efectividad: c[k].efectividad ?? null, cancelacion: c[k].cancelacion ?? null };
+    if (c && c.novedades) o.novedades = { solucion: c.novedades.solucion ?? null, gestion_acida: c.novedades.gestion_acida ?? null, gestiones_hora: c.novedades.gestiones_hora ?? null }; return o; };
   const cargo = (c: any) => ({
     cargo: c.cargo, medible: c.medible, dias: c.dias, gest: c.gest, conf: c.conf, canc: c.canc, reprog: c.reprog, horas: c.horas,
     efectividad_real: c.efectividad_real, efectividad_cumpl: c.efectividad_cumpl,
     cancelacion_real: c.cancelacion_real, cancelacion_cumpl: c.cancelacion_cumpl,
-    ritmo: c.ritmo, compuerta: c.compuerta, general: c.general,
+    ritmo: c.ritmo, compuerta: c.compuerta, general: c.general, dias_nuevo: c.dias_nuevo ?? 0, metas_p: mp(c.metas_p),
   });
   const dia = (d: any) => ({ fecha: d.fecha, estado: d.estado, turno: d.turno, gest: d.gest, conf: d.conf, canc: d.canc, reprog: d.reprog, horas: d.horas, ...(d.bloque ? { bloque: d.bloque } : {}) });
   const diaX = (x: any) => x ? ({ fecha: x.fecha, cargo: x.cargo, turno: x.turno, gest: x.gest, conf: x.conf, canc: x.canc, reprog: x.reprog, horas: x.horas,
     efectividad_real: x.efectividad_real, efectividad_cumpl: x.efectividad_cumpl, cancelacion_real: x.cancelacion_real, cancelacion_cumpl: x.cancelacion_cumpl,
-    ritmo: x.ritmo, compuerta: x.compuerta, general: x.general, medible: x.medible }) : null;
+    ritmo: x.ritmo, compuerta: x.compuerta, general: x.general, medible: x.medible, nuevo: x.nuevo === true, metas_p: mp(x.metas_p) }) : null;
   const aud = (a: any) => a ? ({ auditadas: a.auditadas, errores: a.errores, pct: a.pct, cumpl: a.cumpl }) : null;
   const lider = (l: any) => l ? ({ nombre: l.nombre, etiqueta: l.etiqueta }) : null;
   const metas: any = {};
@@ -163,10 +168,12 @@ function proyectarMatriz(r: any): any {
   const consDia = consolidar(r.consolidado_dia);   // fila del líder en la tabla de Hoy / Día (012)
   return {
     mes: r.mes, hoy: r.hoy, desde: r.desde, hasta: r.hasta, dia: r.dia, estado: r.estado, compuerta_ritmo: r.compuerta_ritmo, auditoria_meta_pct: r.auditoria_meta_pct, asignaciones_hoy: r.asignaciones_hoy,
+    nuevos: r.nuevos ? { dias: r.nuevos.dias, compuerta_ritmo: r.nuevos.compuerta_ritmo ?? null, auditoria_meta_pct: r.nuevos.auditoria_meta_pct ?? null, cargos: nvCargos(r.nuevos.cargos) } : null,   // metas de personas nuevas (046)
     metas, lideres,
     agentes: (r.agentes || []).map((a: any) => ({
       agent_id: a.agent_id, nombre: a.nombre, cargo_permanente: a.cargo_permanente, cargo_hoy: a.cargo_hoy, turno_hoy: a.turno_hoy, asignado_hasta: a.asignado_hasta,
       dia: diaX(a.dia), auditoria: aud(a.auditoria), errores: a.errores, tardes: a.tardes,
+      nuevo: a.nuevo ? { desde: a.nuevo.desde, hasta: a.nuevo.hasta, dias_mes: a.nuevo.dias_mes, dias_nuevo: a.nuevo.dias_nuevo, auditoria: a.nuevo.auditoria === true } : null,
       dia_bloques: Array.isArray(a.dia_bloques) ? a.dia_bloques.map((x: any) => ({ ...diaX(x), bloque: x.bloque, desde_hh: x.desde_hh, hasta_hh: x.hasta_hh, vuelve_hh: x.vuelve_hh, desde_min: x.desde_min ?? null, hasta_min: x.hasta_min ?? null, vuelve_min: x.vuelve_min ?? null })) : null,   // dos cargos en la jornada (033)
       cargos: (a.cargos || []).map(cargo), dias: (a.dias || []).map(dia),
     })),
@@ -197,10 +204,11 @@ function generalLideres(r: any, nov: any): void {
 // Novedades (D-024/D-027): bloque aparte de var_novedades_mes; lista blanca sin dinero
 function proyectarNovedades(n: any): any {
   const d = (x: any) => x ? ({ fecha: x.fecha, turno: x.turno, intentos: x.intentos, ordenes: x.ordenes, ordenes_sol: x.ordenes_sol, intentos_validos: x.intentos_validos, ordenes_acidas: x.ordenes_acidas,
-    pendientes: x.pendientes, horas: x.horas, solucion_real: x.solucion_real, acida_real: x.acida_real, gest_h: x.gest_h }) : null;
-  const m = (x: any) => x ? ({ ...d(x), dias: x.dias, intentos_cerrados: x.intentos_cerrados, sin_pais: x.sin_pais, solucion_cumpl: x.solucion_cumpl, acida_cumpl: x.acida_cumpl, gest_h_cumpl: x.gest_h_cumpl, general: x.general }) : null;
+    pendientes: x.pendientes, horas: x.horas, solucion_real: x.solucion_real, acida_real: x.acida_real, gest_h: x.gest_h, ...(x.nuevo === true ? { nuevo: true } : {}) }) : null;
+  const mt = (x: any) => x ? ({ solucion: x.solucion ?? null, gestion_acida: x.gestion_acida ?? null, gestiones_hora: x.gestiones_hora ?? null }) : null;   // metas de personas nuevas (046)
+  const m = (x: any) => x ? ({ ...d(x), dias: x.dias, intentos_cerrados: x.intentos_cerrados, sin_pais: x.sin_pais, solucion_cumpl: x.solucion_cumpl, acida_cumpl: x.acida_cumpl, gest_h_cumpl: x.gest_h_cumpl, general: x.general, dias_nuevo: x.dias_nuevo ?? 0, metas_p: mt(x.metas_p) }) : null;
   return { mes: n?.mes, hoy: n?.hoy, desde: n?.desde, hasta: n?.hasta, dia: n?.dia,
-    metas: { solucion: n?.metas?.solucion, gestion_acida: n?.metas?.gestion_acida, gestiones_hora: n?.metas?.gestiones_hora },
+    metas: { solucion: n?.metas?.solucion, gestion_acida: n?.metas?.gestion_acida, gestiones_hora: n?.metas?.gestiones_hora }, metas_nuevos: mt(n?.metas_nuevos),
     agentes: (n?.agentes || []).map((a: any) => ({ agent_id: a.agent_id, nombre: a.nombre, dia: d(a.dia), mes: m(a.mes), dias: (a.dias || []).map(d) })),
     sin_puente: (n?.sin_puente || []).map((s: any) => ({ agent_id: s.agent_id, nombre: s.nombre })),
     sin_asignar: (n?.sin_asignar || []).map((s: any) => ({ agent_id: s.agent_id, nombre: s.nombre, fecha: s.fecha, intentos: s.intentos })) };

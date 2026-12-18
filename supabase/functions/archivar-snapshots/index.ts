@@ -1,7 +1,8 @@
-// archivar-snapshots: pasa al almacenamiento de archivos las copias de Refresh (tabla `snapshot`) de más de tres meses.
-// Pedido de Daniel (input 41, 18-dic-2026): «en diciembre, se guardaría todo lo de septiembre hacia atrás».
+// archivar-snapshots: pasa al almacenamiento de archivos las copias de Refresh (tabla `snapshot`) de más de dos meses.
+// Pedido de Daniel (18-dic-2026): archivar lo viejo sin perderlo; con Refresh cada 10 minutos, en la base quedan los
+// últimos dos meses («mantén 2 meses»).
 //
-//  · Corte: primer día del mes de hace dos meses, hora de Colombia (en diciembre: 1 de octubre). Todo lo anterior se archiva.
+//  · Corte: el mismo día de hace dos meses, hora de Colombia (el 18 de diciembre: 18 de octubre). Todo lo anterior se archiva.
 //  · Un archivo por día en el bucket privado `snapshot-archivo`: AAAA/MM/AAAA-MM-DD.ndjson.gz
 //    (una línea por copia: {"id":…,"created_at":…,"data":…}, comprimido con gzip).
 //  · Cada archivo se vuelve a descargar y se compara (sha256 del contenido descomprimido) antes de dar el día por archivado.
@@ -75,9 +76,10 @@ Deno.serve(async (req: Request) => {
   try {
     const borrar = (await cfg("snapshot_archivo_borrar")) === "si";
     const hasta = await cfg("snapshot_archivo_hasta");
-    // Corte: primer día del mes de hace dos meses, en hora de Colombia.
+    // Corte: el mismo día de hace dos meses, en hora de Colombia (si ese mes no tiene ese día, su último día).
     const ahoraCol = new Date(Date.now() - 5 * 3600 * 1000);
-    const corteDia = diaISO(new Date(Date.UTC(ahoraCol.getUTCFullYear(), ahoraCol.getUTCMonth() - 2, 1)));
+    const finMesCorte = new Date(Date.UTC(ahoraCol.getUTCFullYear(), ahoraCol.getUTCMonth() - 1, 0)).getUTCDate();   // días del mes de hace dos meses
+    const corteDia = diaISO(new Date(Date.UTC(ahoraCol.getUTCFullYear(), ahoraCol.getUTCMonth() - 2, Math.min(ahoraCol.getUTCDate(), finMesCorte))));
     const corte = inicioCol(corteDia);
 
     const hechos: unknown[] = [];
