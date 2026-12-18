@@ -160,7 +160,7 @@ function proyectarMatriz(r: any): any {
     for (const k of Object.keys(src || {})) {
       const c = src[k];
       out[k] = { gest: c.gest, conf: c.conf, canc: c.canc, efectividad_real: c.efectividad_real, efectividad_cumpl: c.efectividad_cumpl,
-        cancelacion_real: c.cancelacion_real, cancelacion_cumpl: c.cancelacion_cumpl, ritmo: c.ritmo, compuerta: c.compuerta, general: c.general, lider: lider(c.lider) };
+        cancelacion_real: c.cancelacion_real, cancelacion_cumpl: c.cancelacion_cumpl, ritmo: c.ritmo, compuerta: c.compuerta, compuerta_ritmo: c.compuerta_ritmo ?? null, general: c.general, lider: lider(c.lider) };
     }
     return out;
   };
@@ -180,7 +180,7 @@ function proyectarMatriz(r: any): any {
     consolidado: cons, consolidado_dia: consDia,
     // consolidado por líder con la regla del cierre (036): los agentes que firmó cada uno
     lideres_mes: !Array.isArray(r.lideres_mes) ? undefined : r.lideres_mes.map((l: any) => ({ nombre: l.nombre, etiqueta: l.etiqueta, gest: l.gest, conf: l.conf, canc: l.canc, efectividad_real: l.efectividad_real, efectividad_cumpl: l.efectividad_cumpl,
-      cancelacion_real: l.cancelacion_real, cancelacion_cumpl: l.cancelacion_cumpl, ritmo: l.ritmo, compuerta: l.compuerta, general: l.general })),
+      cancelacion_real: l.cancelacion_real, cancelacion_cumpl: l.cancelacion_cumpl, ritmo: l.ritmo, compuerta: l.compuerta, compuerta_ritmo: l.compuerta_ritmo ?? null, general: l.general })),
     sin_asignar: (r.sin_asignar || []).map((s: any) => ({ agent_id: s.agent_id, fecha: s.fecha, gest: s.gest, estado: s.estado })),
   };
 }
