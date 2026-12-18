@@ -242,7 +242,7 @@ async function vResumen(){var hoy=hoyISO();main.innerHTML='<div class="card"><di
   await pintarResumen();if(resTimer)clearInterval(resTimer);resTimer=setInterval(function(){if(tab==="resumen"&&!document.hidden)pintarResumen(true)},120000)}   // cada 2 minutos y solo con la pestaña a la vista
 document.addEventListener("visibilitychange",function(){if(!document.hidden&&yo&&tab==="resumen"&&resTimer&&Date.now()-resUlt>120000)pintarResumen(true)});   // al volver a la pestaña, se pone al día
 async function pintarResumen(auto){try{await cargarResumen(auto)}catch(e){$("t1").innerHTML='<div class="card"><span class="err">'+esc(e.message)+'</span></div>';return}
-  $("meta").textContent="Acumulado hasta "+(R.hasta||"")+" · actualizado "+new Date().toLocaleTimeString("es-CO",{hour:"2-digit",minute:"2-digit"});
+  $("meta").textContent="Acumulado hasta "+(R.hasta||"")+" · actualizado "+new Date(R.calculado_en||Date.now()).toLocaleTimeString("es-CO",{hour:"2-digit",minute:"2-digit"});
   var ban="";if(R.mes===mesISO()&&R.asignaciones_hoy===0){var hh=new Date(Date.now()-5*3600000).getUTCHours();if(hh>=7)ban+='<div class="banner warn">Hoy todavía no hay asignación del día. Sin asignación, el día no se mide.</div>'}
   if(R.sin_asignar&&R.sin_asignar.length)ban+='<div class="banner info">Hay '+R.sin_asignar.length+' día(s) con gestiones sin asignación o marcados como ausencia. Revísalos en Asignación del agente.</div>';
   $("ban").innerHTML=ban;if($("fags"))$("fags").innerHTML=(R.agentes||[]).map(function(a){return'<option>'+esc(a.nombre)+'</option>'}).join("");pintarTablas()}

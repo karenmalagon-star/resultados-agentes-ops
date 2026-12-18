@@ -290,9 +290,19 @@ Deno.serve(async (req: Request) => {
         const dia = fechaOk(body.dia) && body.dia.slice(0, 7) === mes ? body.dia : null;   // el día debe estar dentro del mes
         const desde = fechaOk(body.desde) ? body.desde : null;   // filtro de fechas de la tabla mensual
         const hasta = fechaOk(body.hasta) ? body.hasta : null;
-        const { r, nov, novErr } = await matrizDatos({ p_mes: `${mes}-01`, p_dia: dia, p_desde: desde, p_hasta: hasta }, body.fresco === true);
-        if (permitido("admin")) return json({ ok: true, ...r, novedades: nov, novedades_error: novErr });
-        const p = proyectarMatriz(r); p.novedades = nov ? proyectarNovedades(nov) : null; p.novedades_error = novErr;
+        // Vista normal (mes, sin día ni rango): se lee lo que la base ya tiene guardado (041). La base lo recalcula cuando llega
+        // información (cron cada 10 min) o cuando alguien guarda un cambio; aquí no se calcula nada salvo que esté desactualizado.
+        // Con día o rango: cálculo al pedirlo, compartido 50 s en memoria.
+        let r: any, nov: any, novErr: boolean, calculado_en: string | null = null;
+        if (!dia && !desde && !hasta) {
+          const g = await rpc("var_resumen_leer", { p_mes: `${mes}-01` });
+          r = g.resumen; nov = g.novedades; novErr = g.novedades_error === true; calculado_en = g.calculado_en || null;
+          generalLideres(r, nov);
+        } else {
+          ({ r, nov, novErr } = await matrizDatos({ p_mes: `${mes}-01`, p_dia: dia, p_desde: desde, p_hasta: hasta }, body.fresco === true));
+        }
+        if (permitido("admin")) return json({ ok: true, ...r, novedades: nov, novedades_error: novErr, calculado_en });
+        const p = proyectarMatriz(r); p.novedades = nov ? proyectarNovedades(nov) : null; p.novedades_error = novErr; p.calculado_en = calculado_en;
         const s = JSON.stringify(p);
         if (PROHIBIDO.test(s)) { console.error("proyeccion: palabra prohibida detectada; se responde 500 sin cuerpo"); return new Response(null, { status: 500, headers: CORS }); }
         return new Response(JSON.stringify({ ok: true, ...p }), { status: 200, headers: { ...CORS, "content-type": "application/json" } });
